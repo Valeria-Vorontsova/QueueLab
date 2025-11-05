@@ -19,7 +19,7 @@ namespace QueueLab
             var sw = Stopwatch.StartNew();
             long iterations = 0;
 
-            // Чистые измерения
+            // измерения
             while (sw.Elapsed < minDuration || iterations < minIterations)
             {
                 func.Evaluate(n);

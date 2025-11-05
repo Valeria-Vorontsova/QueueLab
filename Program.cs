@@ -1,11 +1,13 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Diagnostics;
 using System.Text;
-using QueueLab.Queues; 
+using System.Text.RegularExpressions;
+using QueueLab.Queues;
+
 namespace QueueLab
 {
     internal class Program
@@ -15,55 +17,10 @@ namespace QueueLab
             try
             {
                 Console.OutputEncoding = Encoding.UTF8;
-
-                string inputPath = "enqueue_dequeue_big6.txt";
-                //string inputPath = "alternating_50k.txt";
-                //string inputPath = "input.txt";
-                //GenerateInputFile(inputPath);
-                GenEnqueueThenDequeue(inputPath, 60000, 60000); // Можно увеличить 
-                //GenAlternating(inputPath, 25000);
-
-                string outCsv = "big_enqueue_dequeue6.csv";
                 var culture = CultureInfo.InvariantCulture;
 
-                using var sw = new StreamWriter(outCsv, false, Encoding.UTF8);
-                sw.WriteLine("queue_type,operation_count,avg_ms_per_call,total_ms,iterations,measurement_index,total_elapsed_sec");
-
-                // бенчмарк на сколько-нибудь минут
-                TimeSpan totalDuration = TimeSpan.FromMinutes(30);
-                Stopwatch overallSw = Stopwatch.StartNew();
-                int measurementIndex = 0;
-
-                while (overallSw.Elapsed < totalDuration)
-                {
-                    measurementIndex++;
-
-                    // Считываем операции из input.txt
-                    var ops = OpParser.ParseInput(inputPath);
-
-                    // ----- ListQueue -----
-                    var listQueueFunc = new QueueFunction(() => new ListQueue(), ops);
-                    var listResult = BenchmarkRunner.Run(listQueueFunc, 1, TimeSpan.FromSeconds(2));
-
-                    sw.WriteLine(string.Format(culture,
-                        "ListQueue,{0},{1:F6},{2:F6},{3},{4},{5:F1}",
-                        ops.Count, listResult.avgMsPerCall, listResult.totalMs, listResult.iterations,
-                        measurementIndex, overallSw.Elapsed.TotalSeconds));
-
-                    // ----- StdQueue -----
-                    var stdQueueFunc = new QueueFunction(() => new StdQueue(), ops);
-                    var stdResult = BenchmarkRunner.Run(stdQueueFunc, 1, TimeSpan.FromSeconds(2));
-
-                    sw.WriteLine(string.Format(culture,
-                        "StdQueue,{0},{1:F6},{2:F6},{3},{4},{5:F1}",
-                        ops.Count, stdResult.avgMsPerCall, stdResult.totalMs, stdResult.iterations,
-                        measurementIndex, overallSw.Elapsed.TotalSeconds));
-
-                    sw.Flush();
-                    Console.WriteLine($"[{overallSw.Elapsed.TotalMinutes:F1} мин] Измерение {measurementIndex} завершено");
-                }
-
-                Console.WriteLine($"Бенчмарк завершен. Результаты сохранены в '{outCsv}'");
+                //RunBenchmarkIncremental("input_rnd.txt", "benchmark_incremental_rnd.csv");
+                RunBenchmarkPartialDequeue();
             }
             catch (Exception ex)
             {
@@ -72,113 +29,207 @@ namespace QueueLab
             }
         }
 
-        //====================
-        // Генерация input.txt
-        //====================
-
-        static void GenerateInputFile(string path, int totalOperations = 50000)
+        // ======================================================
+        // замер с шагом 1000 (до 50 000 операций)
+        // ======================================================
+        static void RunBenchmarkIncremental(string inputPath, string outCsv)
         {
-            string[] words = new string[]
+            var culture = CultureInfo.InvariantCulture;
+            int maxOps = 50000;
+            int step = 1000;
+            TimeSpan perTestDuration = TimeSpan.FromSeconds(1);
+
+            // если файла нет — создаём обычный набор
+            if (!File.Exists(inputPath))
+                GenRandomInput(inputPath, maxOps);
+
+            var allOps = OpParser.ParseInput(inputPath);
+            Console.WriteLine($"Загружено {allOps.Count} операций.\n");
+
+            using var sw = new StreamWriter(outCsv, false, Encoding.UTF8);
+            sw.WriteLine("queue_type,operation_count,avg_ms_per_call,total_ms,iterations,measurement_index,total_elapsed_sec");
+
+            Stopwatch totalSw = Stopwatch.StartNew();
+            int measurementIndex = 0;
+
+            for (int opCount = step; opCount <= maxOps; opCount += step)
             {
-                "apple", "banana", "orange", "pear", "grape",
-                "kiwi", "mango", "peach", "plum", "melon",
-                "cherry", "strawberry", "blueberry", "raspberry",
-                "watermelon", "pineapple", "grapefruit", "lemon"
-            };
-
-            Random rnd = new Random();
-            List<string> tokens = new List<string>();
-
-            for (int i = 0; i < totalOperations; i++)
-            {
-                int opCode = rnd.Next(1, 6); // 1-5
-
-                if (opCode == 1)
+                if (opCount > allOps.Count)
                 {
-                    bool useNumber = rnd.NextDouble() < 0.5;
-                    string value = useNumber
-                        ? rnd.Next(1, 101).ToString()
-                        : words[rnd.Next(words.Length)];
-                    tokens.Add($"1,{value}");
+                    Console.WriteLine($"Пропуск {opCount} — данных меньше ({allOps.Count}).");
+                    continue;
+                }
+
+                measurementIndex++;
+                Console.WriteLine($"[{DateTime.Now:T}] ► Замер {measurementIndex}: {opCount} операций");
+
+                var opsSubset = allOps.Take(opCount).ToList();
+
+                // ListQueue 
+                var listQueueFunc = new QueueFunction(() => new ListQueue(), new List<Op>(opsSubset));
+                var listResult = BenchmarkRunner.Run(listQueueFunc, 1, perTestDuration);
+
+                // StdQueue
+                var stdQueueFunc = new QueueFunction(() => new StdQueue(), new List<Op>(opsSubset));
+                var stdResult = BenchmarkRunner.Run(stdQueueFunc, 1, perTestDuration);
+
+                // запись 
+                sw.WriteLine(string.Format(culture,
+                    "ListQueue,{0},{1:F6},{2:F6},{3},{4},{5:F1}",
+                    opCount, listResult.avgMsPerCall, listResult.totalMs,
+                    listResult.iterations, measurementIndex, totalSw.Elapsed.TotalSeconds));
+
+                sw.WriteLine(string.Format(culture,
+                    "StdQueue,{0},{1:F6},{2:F6},{3},{4},{5:F1}",
+                    opCount, stdResult.avgMsPerCall, stdResult.totalMs,
+                    stdResult.iterations, measurementIndex, totalSw.Elapsed.TotalSeconds));
+
+                sw.Flush();
+
+                double ratio = listResult.avgMsPerCall / stdResult.avgMsPerCall;
+                Console.WriteLine($"   List={listResult.avgMsPerCall:F6} ms | Std={stdResult.avgMsPerCall:F6} ms → {ratio:F1}×\n");
+
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+            }
+
+            totalSw.Stop();
+            Console.WriteLine($"\n Замеры завершены за {totalSw.Elapsed.TotalMinutes:F1} мин.");
+            Console.WriteLine($"Результаты сохранены в '{outCsv}'");
+        }
+
+        // =========================================
+        // Генерация случайного файла
+        // =========================================
+        static void GenRandomInput(string path, int totalOps)
+        {
+            string[] words = { "apple", "banana", "orange", "pear", "grape", "kiwi", "mango", "plum", "melon" };
+            var rnd = new Random();
+            var tokens = new List<string>(totalOps);
+            int currentSize = 0;
+
+            for (int i = 0; i < totalOps; i++)
+            {
+                // 50/50 шанс выбрать enqueue или dequeue
+                bool doDequeue = rnd.NextDouble() < 0.5 && currentSize > 0;
+
+                if (doDequeue)
+                {
+                    tokens.Add("2"); // dequeue
+                    currentSize--;
                 }
                 else
                 {
-                    tokens.Add(opCode.ToString());
+                    string value = rnd.NextDouble() < 0.5
+                        ? rnd.Next(1, 1_000_000).ToString()
+                        : words[rnd.Next(words.Length)];
+                    tokens.Add($"1,{value}");
+                    currentSize++;
                 }
             }
 
             File.WriteAllText(path, string.Join(" ", tokens));
-            Console.WriteLine($"Файл '{path}' с {totalOperations} операциями успешно создан!");
+            Console.WriteLine($"Создан случайный файл {path}: {totalOps} .");
         }
 
-        //====================
-        // Генерация файла с созданием большой очередеи, а затем вывода из очереди
-        //====================
-        static void GenEnqueueThenDequeue(string path, int enqueues, int dequeues)
-        {
-            string[] words = new[] { "apple", "banana", "orange", "pear", "grape", "kiwi", "mango", "peach", "plum", "melon" };
-            var rnd = new Random();
-            var tokens = new List<string>(enqueues + dequeues);
 
-            for (int i = 0; i < enqueues; i++)
+        // =========================================
+        // частичное удаление
+        // =========================================
+        static void RunBenchmarkPartialDequeue()
+        {
+            var culture = CultureInfo.InvariantCulture;
+
+            string inputPath = "input_partial1.txt";
+            string outCsv = "benchmark_partial1.csv";
+            TimeSpan perTestDuration = TimeSpan.FromSeconds(2);
+            // можно менять размеры
+            int start = 50_000;
+            int end = 200_000;
+            int step = 5_000;
+            int[] opCounts = Enumerable.Range(0, (end - start) / step + 1)
+                                       .Select(i => start + i * step)
+                                       .ToArray();
+
+
+            GenPartialDequeue(inputPath, totalOps: 2_000_000, dequeueFraction: 0.5);
+            var allOps = OpParser.ParseInput(inputPath);
+            Console.WriteLine($"Загружено {allOps.Count} операций.\n");
+
+            using var sw = new StreamWriter(outCsv, false, Encoding.UTF8);
+            sw.WriteLine("queue_type,operation_count,avg_ms_per_call,total_ms,iterations,measurement_index,total_elapsed_sec");
+
+            Stopwatch totalSw = Stopwatch.StartNew();
+            int measurementIndex = 0;
+
+            foreach (int opCount in opCounts)
             {
-                bool useNumber = rnd.NextDouble() < 0.5;
-                string value = useNumber ? rnd.Next(1, 1_000_000).ToString() : words[rnd.Next(words.Length)];
-                tokens.Add($"1,{value}");
+                if (opCount > allOps.Count)
+                    continue;
+
+                measurementIndex++;
+                var opsSubset = allOps.Take(opCount).ToList();
+
+                var listQueueFunc = new QueueFunction(() => new ListQueue(), new List<Op>(opsSubset));
+                var listResult = BenchmarkRunner.Run(listQueueFunc, 1, perTestDuration);
+
+                var stdQueueFunc = new QueueFunction(() => new StdQueue(), new List<Op>(opsSubset));
+                var stdResult = BenchmarkRunner.Run(stdQueueFunc, 1, perTestDuration);
+
+                sw.WriteLine(string.Format(culture,
+                    "ListQueue,{0},{1:F6},{2:F6},{3},{4},{5:F1}",
+                    opCount, listResult.avgMsPerCall, listResult.totalMs,
+                    listResult.iterations, measurementIndex, totalSw.Elapsed.TotalSeconds));
+
+                sw.WriteLine(string.Format(culture,
+                    "StdQueue,{0},{1:F6},{2:F6},{3},{4},{5:F1}",
+                    opCount, stdResult.avgMsPerCall, stdResult.totalMs,
+                    stdResult.iterations, measurementIndex, totalSw.Elapsed.TotalSeconds));
             }
-            for (int i = 0; i < dequeues; i++) tokens.Add("2");
 
-            File.WriteAllText(path, string.Join(" ", tokens));
-            Console.WriteLine($"Created {path}: {enqueues} enqueues, {dequeues} dequeues");
+            totalSw.Stop();
+            Console.WriteLine($"\n Бенчмарк завершён за {totalSw.Elapsed.TotalMinutes:F1} мин.");
         }
 
-
-        //======================
-        //
-        //======================
-        static void GenAlternating(string path, int pairs)
+        static void GenPartialDequeue(string path, int totalOps, double dequeueFraction = 0.5)
         {
-            string[] words = new string[]
+            string[] words =
             {
-                "apple", "banana", "orange", "pear", "grape",
-                "kiwi", "mango", "peach", "plum", "melon",
-                "cherry", "strawberry", "blueberry", "raspberry",
-                "watermelon", "pineapple", "grapefruit", "lemon"
+                "apple","banana","orange","pear","grape","kiwi","mango","peach","plum","melon",
+                "cherry","strawberry","blueberry","raspberry","watermelon","pineapple","grapefruit","lemon"
             };
 
             var rnd = new Random();
-            var tokens = new List<string>();
-            for (int i = 0; i < pairs; i++)
+            var tokens = new List<string>(totalOps);
+            int currentSize = 0;
+
+            for (int i = 0; i < totalOps; i++)
             {
-                string value = (rnd.NextDouble() < 0.5) ? rnd.Next(1, 100000).ToString() : words[rnd.Next(words.Length)];
-                tokens.Add($"1,{value}");
-                tokens.Add("2");
+                bool doDequeue = currentSize > 0 && rnd.NextDouble() < dequeueFraction;
+                if (doDequeue)
+                {
+                    tokens.Add("2");
+                    currentSize--;
+                }
+                else
+                {
+                    string value = (rnd.NextDouble() < 0.5)
+                        ? rnd.Next(1, 1_000_000).ToString()
+                        : words[rnd.Next(words.Length)];
+                    tokens.Add($"1,{value}");
+                    currentSize++;
+                }
             }
+
             File.WriteAllText(path, string.Join(" ", tokens));
-        }
-
-
-
-        // ======================
-        // Вспомогательные статистические методы
-        // ======================
-        static double CalculateMedian(List<double> values)
-        {
-            if (values == null || values.Count == 0) return 0;
-            var sorted = values.OrderBy(x => x).ToArray();
-            int mid = sorted.Length / 2;
-            return (sorted.Length % 2 == 0)
-                ? (sorted[mid - 1] + sorted[mid]) / 2.0
-                : sorted[mid];
-        }
-
-        static double CalculateStandardDeviation(List<double> values)
-        {
-            if (values == null || values.Count == 0) return 0;
-            double avg = values.Average();
-            double sumSq = values.Sum(v => (v - avg) * (v - avg));
-            return Math.Sqrt(sumSq / values.Count);
+            Console.WriteLine($"Создан {path}: {totalOps} операций, {dequeueFraction:P0} из них — Dequeue.");
         }
     }
 }
+
+
+
+
+
 
